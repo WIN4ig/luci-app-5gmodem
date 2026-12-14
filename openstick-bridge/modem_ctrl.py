@@ -526,7 +526,7 @@ def send_sms(number: str, text: str) -> tuple[bool, str]:
     if not m:
         return False, "Created SMS ID not found"
     sid = m.group(1)
-    rc2, out2, err2 = run_cmd(["mmcli", "-s", sid, "--send"], timeout=20)
+    rc2, out2, err2 = run_cmd(["mmcli", "-s", sid, "--send"], timeout=40)
     if rc2 != 0:
         return False, (err2 or out2).strip()
     return True, sid
@@ -567,42 +567,51 @@ def ussd(action: str, code: str = "") -> tuple[bool, dict[str, Any]]:
         return False, {"reply": "", "actionRequired": False, "error": "No modem found"}
     if action == "cancel":
         with _USSD_LOCK:
-            try:
-                _at_write(b"AT+CUSD=2\r")
-            except OSError:
-                run_cmd(["mmcli", "-m", mid, "--3gpp-ussd-cancel"], timeout=10)
+            rc, _, _ = run_cmd(["mmcli", "-m", mid, "--3gpp-ussd-cancel"], timeout=10)
+            if rc != 0:
+                try:
+                    _at_write(b"AT+CUSD=2\r")
+                except OSError:
+                    pass
         return True, {"reply": "", "actionRequired": False}
     if action not in ("initiate", "respond"):
         return False, {"reply": "", "actionRequired": False, "error": "Invalid USSD action"}
     if not re.fullmatch(r"[0-9*#+]{1,64}", code or ""):
         return False, {"reply": "", "actionRequired": False, "error": "Invalid USSD code"}
 
-    # ModemManager's QMI Voice USSD fails on this MSM8916 firmware; sending GSM AT+CUSD
-    # to /dev/wwan0at0 triggers CSFB cleanly while MM decodes +CUSD into DBus status.
+    # On MSM8916 QMI Voice, single-shot USSD (*100#) populates NetworkNotification
+    # and then mmcli exits with 'Aborted: USSD terminated by network' when the network
+    # closes the session. Interactive USSD (*111#) exits 0 with 'user-response'.
     with _USSD_LOCK:
-        st0, notif0, req0 = _ussd_status(mid)
-        try:
-            if action == "initiate" and st0 == "user-response":
-                _at_write(b"AT+CUSD=2\r")
-                time.sleep(0.3)
-            _at_write(b'AT+CSCS="GSM"\r')
-            time.sleep(0.25)
-            _at_write(f'AT+CUSD=1,"{code}",15\r'.encode("ascii"))
-        except OSError as exc:
-            return False, {"reply": str(exc), "actionRequired": False}
+        st0, _, _ = _ussd_status(mid)
+        if action == "initiate" and st0 not in ("", "idle"):
+            rc_c, _, _ = run_cmd(["mmcli", "-m", mid, "--3gpp-ussd-cancel"], timeout=8)
+            if rc_c != 0:
+                try:
+                    _at_write(b"AT+CUSD=2\r")
+                    time.sleep(0.3)
+                except OSError:
+                    pass
 
-        deadline = time.monotonic() + 16.0
-        start = time.monotonic()
-        while time.monotonic() < deadline:
-            time.sleep(0.4)
-            st, notif, req = _ussd_status(mid)
-            if st == "user-response" and req and (action == "respond" or req != req0):
-                return True, {"reply": req, "actionRequired": True}
-            if notif and notif != notif0 and st != "user-response":
-                return True, {"reply": notif, "actionRequired": False}
-            if time.monotonic() - start >= 5.0 and st == "idle" and notif and notif == notif0:
-                return True, {"reply": notif, "actionRequired": False}
-    return False, {"reply": "No USSD response", "actionRequired": False}
+        flag = "--3gpp-ussd-initiate" if action == "initiate" else "--3gpp-ussd-respond"
+        rc, out, err = run_cmd(["mmcli", "-m", mid, f"{flag}={code}"], timeout=35)
+        if rc != 0 and action == "initiate" and "WrongState" in (err or out):
+            run_cmd(["mmcli", "-m", mid, "--3gpp-ussd-cancel"], timeout=8)
+            rc, out, err = run_cmd(["mmcli", "-m", mid, f"{flag}={code}"], timeout=35)
+        st, notif, req = _ussd_status(mid)
+        if rc == 0:
+            reply = out.strip()
+            m = re.search(r"(?:new reply from network|response|reply):\s*'?(.*?)'?\s*$", reply, re.S | re.I)
+            if m:
+                reply = m.group(1).strip()
+            if not reply:
+                reply = req if st == "user-response" else notif
+            return True, {"reply": reply, "actionRequired": st == "user-response"}
+
+        err_msg = (err or out).strip()
+        if ("Aborted" in err_msg or "terminated by network" in err_msg) and notif:
+            return True, {"reply": notif, "actionRequired": False}
+        return False, {"reply": err_msg, "actionRequired": False}
 
 
 def build_remote_tele() -> dict[str, Any]:
